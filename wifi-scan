@@ -1,0 +1,446 @@
+#include <windows.h>
+#include <wlanapi.h>
+#include <iostream>
+#include <iomanip>
+#include <vector>
+#include <string>
+#include <thread>
+#include <chrono>
+#include <conio.h>
+#include <algorithm>
+#include <map>
+
+#pragma comment(lib, "wlanapi.lib")
+#pragma comment(lib, "ole32.lib")
+
+class WiFiScanner {
+private:
+    HANDLE hClient;
+    DWORD dwMaxClient;
+    DWORD dwCurVersion;
+    std::vector<GUID> interfaces;
+
+public:
+    WiFiScanner() : hClient(NULL), dwMaxClient(2), dwCurVersion(0) {
+        DWORD dwResult = WlanOpenHandle(dwMaxClient, NULL, &dwCurVersion, &hClient);
+        if (dwResult != ERROR_SUCCESS) {
+            throw std::runtime_error("WlanOpenHandle failed. Error: " + std::to_string(dwResult) +
+                "\nRun as Administrator!");
+        }
+
+        // Получаем список интерфейсов
+        PWLAN_INTERFACE_INFO_LIST pIfList = NULL;
+        dwResult = WlanEnumInterfaces(hClient, NULL, &pIfList);
+        if (dwResult != ERROR_SUCCESS) {
+            WlanCloseHandle(hClient, NULL);
+            throw std::runtime_error("WlanEnumInterfaces failed. Error: " + std::to_string(dwResult));
+        }
+
+        std::cout << "Found " << pIfList->dwNumberOfItems << " wireless interface(s)\n";
+
+        for (DWORD i = 0; i < pIfList->dwNumberOfItems; i++) {
+            interfaces.push_back(pIfList->InterfaceInfo[i].InterfaceGuid);
+            std::wcout << L"Interface " << i << L": " << pIfList->InterfaceInfo[i].strInterfaceDescription << L"\n";
+        }
+
+        WlanFreeMemory(pIfList);
+
+        if (interfaces.empty()) {
+            WlanCloseHandle(hClient, NULL);
+            throw std::runtime_error("No wireless interfaces found!");
+        }
+    }
+
+    ~WiFiScanner() {
+        if (hClient != NULL) {
+            WlanCloseHandle(hClient, NULL);
+        }
+    }
+
+    struct NetworkInfo {
+        std::string ssid;
+        std::string bssid;
+        int rssi;
+        int channel;
+        std::string security;
+        std::string band;
+        ULONG centerFreq;
+    };
+
+    std::string BSSIDToString(const DOT11_MAC_ADDRESS& bssid) {
+        char buffer[18];
+        snprintf(buffer, sizeof(buffer), "%02X:%02X:%02X:%02X:%02X:%02X",
+            bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+        return std::string(buffer);
+    }
+
+    // Получаем тип безопасности из флагов
+    std::string GetSecurityFromFlags(DOT11_BSS_TYPE bssType, ULONG dot11DefaultAuthAlgorithm,
+        ULONG dot11DefaultCipherAlgorithm, BOOL bSecurityEnabled) {
+        if (!bSecurityEnabled) {
+            return "Open";
+        }
+
+        std::string auth;
+        std::string cipher;
+
+        // Определяем алгоритм шифрования
+        switch (dot11DefaultCipherAlgorithm) {
+        case DOT11_CIPHER_ALGO_NONE:    cipher = "None"; break;
+        case DOT11_CIPHER_ALGO_WEP40:   cipher = "WEP40"; break;
+        case DOT11_CIPHER_ALGO_TKIP:    cipher = "TKIP"; break;
+        case DOT11_CIPHER_ALGO_CCMP:    cipher = "CCMP(AES)"; break;
+        case DOT11_CIPHER_ALGO_WEP104:  cipher = "WEP104"; break;
+        case DOT11_CIPHER_ALGO_WEP:     cipher = "WEP"; break;
+        default: cipher = "Unknown"; break;
+        }
+
+        // Определяем алгоритм аутентификации
+        switch (dot11DefaultAuthAlgorithm) {
+        case DOT11_AUTH_ALGO_80211_OPEN:      auth = "Open"; break;
+        case DOT11_AUTH_ALGO_80211_SHARED_KEY: auth = "Shared"; break;
+        case DOT11_AUTH_ALGO_WPA:             auth = "WPA"; break;
+        case DOT11_AUTH_ALGO_WPA_PSK:         auth = "WPA-PSK"; break;
+        case DOT11_AUTH_ALGO_RSNA:            auth = "WPA2"; break;
+        case DOT11_AUTH_ALGO_RSNA_PSK:        auth = "WPA2-PSK"; break;
+        case DOT11_AUTH_ALGO_WPA3:            auth = "WPA3"; break;
+        case DOT11_AUTH_ALGO_WPA3_SAE:        auth = "WPA3-SAE"; break;
+        default: auth = "Unknown"; break;
+        }
+
+        if (auth == "Open" && cipher != "None") {
+            return cipher;
+        }
+
+        return auth + "-" + cipher;
+    }
+
+    int FrequencyToChannel(ULONG freq) {
+        // 2.4 GHz
+        if (freq == 2412) return 1;
+        if (freq == 2417) return 2;
+        if (freq == 2422) return 3;
+        if (freq == 2427) return 4;
+        if (freq == 2432) return 5;
+        if (freq == 2437) return 6;
+        if (freq == 2442) return 7;
+        if (freq == 2447) return 8;
+        if (freq == 2452) return 9;
+        if (freq == 2457) return 10;
+        if (freq == 2462) return 11;
+        if (freq == 2467) return 12;
+        if (freq == 2472) return 13;
+        if (freq == 2484) return 14;
+
+        // 5 GHz
+        if (freq >= 5000 && freq <= 5900) {
+            return 36 + (freq - 5000) / 5;
+        }
+
+        // 6 GHz
+        if (freq >= 5935 && freq <= 7115) {
+            return 1 + (freq - 5935) / 5;
+        }
+
+        return 0;
+    }
+
+    std::vector<NetworkInfo> ScanNetworks() {
+        std::vector<NetworkInfo> networks;
+        std::map<std::string, std::string> securityMap; // BSSID -> security
+
+        for (const auto& ifGuid : interfaces) {
+            // Сначала получаем список доступных сетей (для информации о безопасности)
+            PWLAN_AVAILABLE_NETWORK_LIST pAvailableList = NULL;
+            DWORD dwResult = WlanGetAvailableNetworkList(hClient, &ifGuid,
+                WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_ADHOC_PROFILES |
+                WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+                NULL, &pAvailableList);
+
+            if (dwResult == ERROR_SUCCESS && pAvailableList != NULL) {
+                for (DWORD i = 0; i < pAvailableList->dwNumberOfItems; i++) {
+                    WLAN_AVAILABLE_NETWORK& network = pAvailableList->Network[i];
+
+                    // Конвертируем BSSID (берем первый из списка, если есть)
+                    std::string security;
+
+                    // Получаем безопасность из флагов
+                    security = GetSecurityFromFlags(
+                        network.dot11BssType,
+                        network.dot11DefaultAuthAlgorithm,
+                        network.dot11DefaultCipherAlgorithm,
+                        network.bSecurityEnabled
+                    );
+
+                    // Сохраняем SSID -> security
+                    char ssidBuffer[256] = { 0 };
+                    int ssidLen = network.dot11Ssid.uSSIDLength;
+                    if (ssidLen > 0 && ssidLen < 256) {
+                        memcpy(ssidBuffer, network.dot11Ssid.ucSSID, ssidLen);
+                        std::string ssid(ssidBuffer, ssidLen);
+                        // Очищаем от непечатных символов
+                        ssid.erase(
+                            std::remove_if(ssid.begin(), ssid.end(),
+                                [](unsigned char c) { return c < 32 || c > 126; }),
+                            ssid.end()
+                        );
+                        securityMap[ssid] = security;
+                    }
+                }
+                WlanFreeMemory(pAvailableList);
+            }
+
+            // Теперь сканируем
+            std::cout << "Scanning... ";
+            dwResult = WlanScan(hClient, &ifGuid, NULL, NULL, NULL);
+
+            if (dwResult != ERROR_SUCCESS) {
+                std::cerr << "WlanScan failed: " << dwResult << "\n";
+                continue;
+            }
+
+            // Ждем завершения сканирования
+            bool scanComplete = false;
+            for (int retry = 0; retry < 15 && !scanComplete; retry++) {
+                Sleep(400);
+
+                PWLAN_BSS_LIST pBssList = NULL;
+                dwResult = WlanGetNetworkBssList(hClient, &ifGuid, NULL,
+                    dot11_BSS_type_any, FALSE, NULL, &pBssList);
+
+                if (dwResult == ERROR_SUCCESS && pBssList != NULL) {
+                    std::cout << "Found " << pBssList->dwNumberOfItems << " networks\n";
+
+                    for (DWORD j = 0; j < pBssList->dwNumberOfItems; j++) {
+                        WLAN_BSS_ENTRY& entry = pBssList->wlanBssEntries[j];
+
+                        NetworkInfo net;
+
+                        // BSSID
+                        net.bssid = BSSIDToString(entry.dot11Bssid);
+
+                        // RSSI
+                        net.rssi = entry.lRssi;
+
+                        // Frequency and Channel
+                        net.centerFreq = entry.ulChCenterFrequency;
+                        net.channel = FrequencyToChannel(net.centerFreq);
+
+                        // Band
+                        if (net.centerFreq > 5000) {
+                            net.band = "5 GHz";
+                        }
+                        else if (net.centerFreq > 2400) {
+                            net.band = "2.4 GHz";
+                        }
+                        else {
+                            net.band = "Unknown";
+                        }
+
+                        // SSID
+                        if (entry.dot11Ssid.uSSIDLength > 0) {
+                            char ssidBuffer[256] = { 0 };
+                            memcpy(ssidBuffer, entry.dot11Ssid.ucSSID, entry.dot11Ssid.uSSIDLength);
+                            net.ssid = std::string(ssidBuffer, entry.dot11Ssid.uSSIDLength);
+                            // Очищаем от непечатных символов
+                            net.ssid.erase(
+                                std::remove_if(net.ssid.begin(), net.ssid.end(),
+                                    [](unsigned char c) { return c < 32 || c > 126; }),
+                                net.ssid.end()
+                            );
+                        }
+                        else {
+                            net.ssid = "<Hidden>";
+                        }
+
+                        // Security - ищем в карте по SSID
+                        auto it = securityMap.find(net.ssid);
+                        if (it != securityMap.end()) {
+                            net.security = it->second;
+                        }
+                        else {
+                            net.security = "Unknown";
+                        }
+
+                        // Проверяем, нет ли уже такой сети (по BSSID)
+                        bool duplicate = false;
+                        for (const auto& existing : networks) {
+                            if (existing.bssid == net.bssid) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+
+                        if (!duplicate) {
+                            networks.push_back(net);
+                        }
+                    }
+
+                    WlanFreeMemory(pBssList);
+                    scanComplete = true;
+                }
+            }
+        }
+
+        // Сортируем по RSSI (сигнал)
+        std::sort(networks.begin(), networks.end(),
+            [](const NetworkInfo& a, const NetworkInfo& b) {
+                return a.rssi > b.rssi;
+            });
+
+        return networks;
+    }
+};
+
+void ClearScreen() {
+    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    DWORD count;
+    DWORD cellCount;
+    COORD homeCoords = { 0, 0 };
+
+    if (hConsole == INVALID_HANDLE_VALUE) return;
+
+    if (!GetConsoleScreenBufferInfo(hConsole, &csbi)) return;
+    cellCount = csbi.dwSize.X * csbi.dwSize.Y;
+
+    if (!FillConsoleOutputCharacter(hConsole, (TCHAR)' ', cellCount, homeCoords, &count)) return;
+    if (!FillConsoleOutputAttribute(hConsole, csbi.wAttributes, cellCount, homeCoords, &count)) return;
+
+    SetConsoleCursorPosition(hConsole, homeCoords);
+}
+
+void SetColor(int color) {
+    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+    SetConsoleTextAttribute(hConsole, color);
+}
+
+int main() {
+    try {
+        SetConsoleTitle(L"WiFi Scanner - Windows Edition");
+        system("mode con: cols=100 lines=40");
+
+        std::cout << "Initializing WiFi Scanner...\n";
+        std::cout << "=============================\n\n";
+
+        WiFiScanner scanner;
+
+        std::cout << "\nScanner ready! Auto-scanning every 5 seconds...\n";
+        std::cout << "Press 'q' to quit\n\n";
+        Sleep(1000);
+
+        bool running = true;
+
+        // Поток для обработки ввода
+        std::thread inputThread([&running]() {
+            while (running) {
+                if (_kbhit()) {
+                    char ch = _getch();
+                    if (ch == 'q' || ch == 'Q') {
+                        running = false;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            });
+
+        auto lastScan = std::chrono::steady_clock::now();
+        int scanCount = 0;
+
+        while (running) {
+            auto now = std::chrono::steady_clock::now();
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - lastScan).count();
+
+            // Сканируем каждые 5 секунд
+            if (elapsed >= 5) {
+                scanCount++;
+                auto networks = scanner.ScanNetworks();
+                lastScan = std::chrono::steady_clock::now();
+
+                ClearScreen();
+
+                // Header
+                SetColor(11); // Cyan
+                std::cout << "WiFi Scanner v3.0 - Windows Edition";
+                std::cout << "  [Scan #" << scanCount << "]\n";
+                std::cout << "=====================================================================\n\n";
+
+                // Column headers
+                SetColor(14); // Yellow
+                std::cout << std::left
+                    << std::setw(30) << "SSID"
+                    << std::setw(20) << "BSSID"
+                    << std::setw(8) << "RSSI"
+                    << std::setw(6) << "CH"
+                    << std::setw(10) << "Band"
+                    << std::setw(25) << "Security" << std::endl;
+
+                SetColor(15); // White
+                std::cout << std::string(99, '-') << std::endl;
+
+                if (networks.empty()) {
+                    SetColor(12); // Red
+                    std::cout << "\n  NO NETWORKS FOUND!\n\n";
+                    std::cout << "  Troubleshooting:\n";
+                    std::cout << "    1. Run as Administrator\n";
+                    std::cout << "    2. Check Wi-Fi is enabled\n";
+                    std::cout << "    3. Check WLAN AutoConfig service\n\n";
+                }
+                else {
+                    // Display networks
+                    int num = 1;
+                    for (const auto& net : networks) {
+                        // Color based on signal strength
+                        if (net.rssi > -50) {
+                            SetColor(10); // Green - Strong signal
+                        }
+                        else if (net.rssi > -70) {
+                            SetColor(14); // Yellow - Medium signal
+                        }
+                        else if (net.rssi > -80) {
+                            SetColor(6);  // Dark Yellow
+                        }
+                        else {
+                            SetColor(12); // Red - Weak signal
+                        }
+
+                        std::cout << std::left
+                            << std::setw(30) << net.ssid.substr(0, 29)
+                            << std::setw(20) << net.bssid
+                            << std::setw(8) << net.rssi
+                            << std::setw(6) << net.channel
+                            << std::setw(10) << net.band
+                            << std::setw(25) << net.security << std::endl;
+                        num++;
+                    }
+                }
+
+                SetColor(15);
+                std::cout << "\n" << std::string(99, '=') << std::endl;
+                std::cout << "Total: " << networks.size()
+                    << " networks | Auto-refresh: 5s | Press 'q' to quit\n";
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        inputThread.join();
+        SetColor(15);
+        std::cout << "\nScanner stopped.\n";
+
+    }
+    catch (const std::exception& e) {
+        SetColor(12);
+        std::cerr << "\nERROR: " << e.what() << std::endl;
+        std::cerr << "\nMake sure to:\n";
+        std::cerr << "1. Run as ADMINISTRATOR\n";
+        std::cerr << "2. Have Wi-Fi enabled\n";
+        std::cerr << "3. WLAN AutoConfig service is running\n";
+        SetColor(15);
+        std::cout << "\nPress any key to exit...\n";
+        _getch();
+        return 1;
+    }
+
+    return 0;
+}
